@@ -483,6 +483,7 @@ static FONT_5X7: [[u8; 7]; 96] = [
 ];
 
 // ── Preview helper: generate shape outline for canvas rendering ──
+#[allow(dead_code)]
 pub fn shape_outline_points(
     shape: &str, text: &str, zone_w: i32, zone_h: i32,
 ) -> Vec<(i32, i32)> {

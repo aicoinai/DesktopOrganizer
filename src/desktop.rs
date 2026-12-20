@@ -250,16 +250,27 @@ pub unsafe fn classify_icons_for_monitor(
     let desktop_dir = dirs::desktop_dir().unwrap_or_default();
     let mut ext_lookup = std::collections::HashMap::new();
     let mut name_to_path = std::collections::HashMap::new();
-    if let Ok(entries) = std::fs::read_dir(&desktop_dir) {
-        for entry in entries.flatten() {
-            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                let path = entry.path();
-                let base = path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
-                let fname = entry.file_name().to_string_lossy().to_string();
-                let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-                name_to_path.insert(fname.to_lowercase(), path.to_string_lossy().to_string());
-                if !ext.is_empty() {
-                    ext_lookup.entry(base).or_insert(format!(".{}", ext));
+    let mut scan_dirs = vec![desktop_dir.clone()];
+    // Public Desktop items show up on the user's desktop too; scan them so previews
+    // can resolve their real paths (and thus real thumbnails/icons).
+    if let Ok(public) = std::env::var("PUBLIC") {
+        let public_desktop = std::path::PathBuf::from(public).join("Desktop");
+        if public_desktop != desktop_dir && public_desktop.is_dir() {
+            scan_dirs.push(public_desktop);
+        }
+    }
+    for dir in &scan_dirs {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    let path = entry.path();
+                    let base = path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+                    name_to_path.insert(fname.to_lowercase(), path.to_string_lossy().to_string());
+                    if !ext.is_empty() {
+                        ext_lookup.entry(base).or_insert(format!(".{}", ext));
+                    }
                 }
             }
         }
@@ -328,68 +339,66 @@ pub fn classify_icon_list(
     desktop_dir: &std::path::Path,
 ) -> Vec<IconClass> {
     icons.iter().map(|icon| {
-        // ── Pre-classification: special icon types (system, folder, network) ──
+        let ext = resolve_ext(icon, ext_lookup, name_to_path);
+        let is_lnk = ext == ".lnk" || icon.name.to_lowercase().ends_with(".lnk");
+        let on_disk = lookup_icon_path(icon, ext_lookup, name_to_path);
+        let lnk_target = if is_lnk {
+            let lnk_path = on_disk
+                .clone()
+                .unwrap_or_else(|| desktop_dir.join(format!("{}.lnk", icon.name)).to_string_lossy().to_string());
+            unsafe { shortcut::resolve_lnk_target(std::path::Path::new(&lnk_path)) }
+        } else {
+            None
+        };
+
+        // Icon source: prefer the .lnk target (exe/dll/ico) so icon extraction never
+        // invokes third-party shell extensions on .lnk files.
+        let icon_source = lnk_target.clone().or(on_disk.clone());
+
         let pre_category = {
             let base = icon.name.strip_suffix(".lnk").unwrap_or(&icon.name);
-            // 1) System icons (CLSID items like 回收站, 此电脑, 网络, 控制面板)
             if is_system_icon(base) {
                 Some("系统图标".to_string())
-            }
-            // 2) Folders (check filesystem before lnk resolution)
-            else if is_folder(&icon.name, desktop_dir) {
+            } else if is_folder(&icon.name, desktop_dir) {
                 Some("文件夹".to_string())
-            }
-            // 3) Network locations — need lnk resolution first, so check after
-            else {
+            } else {
                 None
             }
         };
-
-        // Check network location via lnk target (must resolve .lnk first)
-        let network_check = if pre_category.is_none() {
-            let lnk_target = if icon.name.to_lowercase().ends_with(".lnk")
-                || resolve_ext(icon, ext_lookup) == ".lnk"
-            {
-                let lnk_name = if icon.name.to_lowercase().ends_with(".lnk") {
-                    icon.name.clone()
-                } else {
-                    format!("{}.lnk", icon.name)
-                };
-                unsafe { shortcut::resolve_lnk_target(&desktop_dir.join(&lnk_name)) }
-            } else {
-                None
-            };
-            if is_network_location(&icon.name, &lnk_target) {
-                Some("网络位置".to_string())
-            } else {
-                None
-            }
+        let network_check = if pre_category.is_none() && is_network_location(&icon.name, &lnk_target) {
+            Some("网络位置".to_string())
         } else {
             None
         };
 
         if let Some(cat) = pre_category.or(network_check) {
-            let full_path = name_to_path.get(&icon.name.to_lowercase()).cloned();
+            let full_path = if cat == "文件夹" {
+                let base = icon.name.strip_suffix(".lnk").unwrap_or(&icon.name);
+                let folder = desktop_dir.join(base);
+                if folder.is_dir() {
+                    Some(folder.to_string_lossy().to_string())
+                } else {
+                    icon_source
+                }
+            } else if cat == "网络位置" || cat == "系统图标" {
+                // Avoid network timeouts and let the thumbnail helper use matching stock icons.
+                None
+            } else {
+                icon_source
+            };
             return IconClass { index: icon.index, name: icon.name.clone(), category: cat, full_path };
         }
 
         // ── Regular classification (extension-based + keyword matching) ──
-        let ext = resolve_ext(icon, ext_lookup);
         let category = if ext == ".lnk" {
-            let lnk_name = if icon.name.to_lowercase().ends_with(".lnk") {
-                icon.name.clone()
-            } else {
-                format!("{}.lnk", icon.name)
-            };
-            let target = unsafe { shortcut::resolve_lnk_target(&desktop_dir.join(&lnk_name)) };
-            if let Some(ref t) = target {
+            if let Some(ref t) = lnk_target {
                 let t_ext = std::path::Path::new(t)
                     .extension()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_lowercase();
                 if t_ext == "exe" || t_ext == "dll" || t_ext == "com" {
-                    classify_exe_by_keyword(&icon.name, &target)
+                    classify_exe_by_keyword(&icon.name, &lnk_target)
                 } else if !t_ext.is_empty() {
                     format!(".{}", t_ext)
                 } else {
@@ -403,18 +412,58 @@ pub fn classify_icon_list(
         } else {
             ext
         };
-        let full_path = name_to_path.get(&icon.name.to_lowercase()).cloned();
-        IconClass { index: icon.index, name: icon.name.clone(), category, full_path }
+        IconClass { index: icon.index, name: icon.name.clone(), category, full_path: icon_source }
     }).collect()
 }
 
+/// Resolve the on-disk path for a desktop icon. Explorer hides known extensions
+/// (e.g. `.lnk`) in icon captions, so fall back to `<name><ext>` from the directory scan.
+fn lookup_icon_path(
+    icon: &DesktopIcon,
+    ext_lookup: &std::collections::HashMap<String, String>,
+    name_to_path: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let lower = icon.name.to_lowercase();
+    if let Some(p) = name_to_path.get(&lower) {
+        return Some(p.clone());
+    }
+    // Hidden known extension (e.g. caption "photo" for "photo.png", or "my.file" for "my.file.txt")
+    if let Some(ext) = ext_lookup.get(&lower) {
+        if let Some(p) = name_to_path.get(&format!("{}{}", lower, ext)) {
+            return Some(p.clone());
+        }
+    }
+    // Try common shortcut extensions regardless of ext_lookup
+    for ext in [".lnk", ".url"] {
+        if let Some(p) = name_to_path.get(&format!("{}{}", lower, ext)) {
+            return Some(p.clone());
+        }
+    }
+    None
+}
+
 /// Resolve the effective file extension for an icon, using ext_lookup for hidden extensions.
-fn resolve_ext(icon: &DesktopIcon, ext_lookup: &std::collections::HashMap<String, String>) -> String {
+fn resolve_ext(
+    icon: &DesktopIcon,
+    ext_lookup: &std::collections::HashMap<String, String>,
+    name_to_path: &std::collections::HashMap<String, String>,
+) -> String {
+    let lower = icon.name.to_lowercase();
+    if let Some(ext) = ext_lookup.get(&lower) {
+        return ext.clone();
+    }
+    if let Some(p) = name_to_path.get(&lower) {
+        let e = std::path::Path::new(p)
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        return if e.is_empty() { String::new() } else { format!(".{}", e) };
+    }
     if let Some(dot) = icon.name.rfind('.') {
         icon.name[dot..].to_lowercase()
     } else {
-        let base = icon.name.to_lowercase();
-        ext_lookup.get(&base).cloned().unwrap_or_default()
+        String::new()
     }
 }
 
@@ -571,60 +620,66 @@ fn classify_exe_by_keyword(name: &str, target_path: &Option<String>) -> String {
     "程序".to_string()
 }
 
-pub unsafe fn organize_icons(zones: &[crate::config::Zone], mon_x: i32, mon_y: i32, spacing_scale: f32) -> std::result::Result<usize, String> {
-    println!("[organize] ========== 开始整理 ==========");
-    println!("[organize] 目标显示器: ({}, {}), 区域数量: {}", mon_x, mon_y, zones.len());
-    for (i, z) in zones.iter().enumerate() {
-        println!("[organize]   区域[{}] name={} x={} y={} w={} h={} enabled={} types={:?} sort={} other={}",
-            i, z.name, z.x, z.y, z.width, z.height, z.enabled, z.file_types, z.sort_mode, z.is_other);
-    }
-    
+/// Placements recorded for icons moved on one monitor: icon display name -> (x, y)
+/// relative to that monitor's top-left corner.
+pub type Placements = std::collections::BTreeMap<String, [i32; 2]>;
+
+pub struct OrganizeResult {
+    pub moved: usize,
+    pub placements: Placements,
+}
+
+pub unsafe fn organize_icons(zones: &[crate::config::Zone], mon_x: i32, mon_y: i32, spacing_scale: f32) -> std::result::Result<OrganizeResult, String> {
     // Find the ListView for THIS specific monitor, not the first one system-wide
-    println!("[organize] 查找 ListView for ({}, {})...", mon_x, mon_y);
     let dlv = find_desktop_listview_for_monitor(mon_x, mon_y)
         .ok_or("在当前显示器上找不到桌面图标列表\n请确认该显示器已启用'显示桌面图标'")?;
     let listview = dlv.hwnd;
     let offset_x = mon_x - dlv.parent_left;
     let offset_y = mon_y - dlv.parent_top;
-    println!("[organize] 找到 ListView: {:?}, parent=({},{}), 坐标偏移=({},{})",
-        listview, dlv.parent_left, dlv.parent_top, offset_x, offset_y);
-    
+
     // Detect & suppress auto-arrange (Windows overrides LVM_SETITEMPOSITION when enabled)
     let orig_style = GetWindowLongW(listview, WINDOW_LONG_PTR_INDEX(-16i32)) as u32;
     let auto_arrange_was_on = (orig_style & LVS_AUTOARRANGE as u32) != 0;
-    println!("[organize] ListView style: 0x{:x}, auto_arrange={}", orig_style, auto_arrange_was_on);
     if auto_arrange_was_on {
-        println!("[organize] 暂时关闭 LVS_AUTOARRANGE");
         SetWindowLongW(listview, WINDOW_LONG_PTR_INDEX(-16i32), (orig_style & !(LVS_AUTOARRANGE as u32)) as i32);
     }
 
     let icons = get_all_icons_from(listview)?;
-    println!("[organize] 桌面图标数量: {}", icons.len());
     if icons.is_empty() {
         if auto_arrange_was_on { SetWindowLongW(listview, WINDOW_LONG_PTR_INDEX(-16i32), orig_style as i32); }
-        return Ok(0);
+        return Ok(OrganizeResult { moved: 0, placements: Placements::new() });
     }
 
     let active: Vec<_> = zones.iter().filter(|z| z.enabled).collect();
-    println!("[organize] 启用的区域: {}", active.len());
     if active.is_empty() {
         if auto_arrange_was_on { SetWindowLongW(listview, WINDOW_LONG_PTR_INDEX(-16i32), orig_style as i32); }
-        return Ok(0);
+        return Ok(OrganizeResult { moved: 0, placements: Placements::new() });
     }
 
     let desktop_dir = dirs::desktop_dir().unwrap_or_default();
     let mut ext_lookup = std::collections::HashMap::new();
     let mut name_to_path = std::collections::HashMap::new();
-    if let Ok(entries) = std::fs::read_dir(&desktop_dir) {
-        for entry in entries.flatten() {
-            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                let path = entry.path();
-                let base = path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
-                let fname = entry.file_name().to_string_lossy().to_string();
-                let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-                name_to_path.insert(fname.to_lowercase(), path.to_string_lossy().to_string());
-                if !ext.is_empty() {
-                    ext_lookup.entry(base).or_insert(format!(".{}", ext));
+    let mut scan_dirs = vec![desktop_dir.clone()];
+    // Public Desktop items show up on the user's desktop too; scan them so previews
+    // can resolve their real paths (and thus real thumbnails/icons).
+    if let Ok(public) = std::env::var("PUBLIC") {
+        let public_desktop = std::path::PathBuf::from(public).join("Desktop");
+        if public_desktop != desktop_dir && public_desktop.is_dir() {
+            scan_dirs.push(public_desktop);
+        }
+    }
+    for dir in &scan_dirs {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    let path = entry.path();
+                    let base = path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+                    name_to_path.insert(fname.to_lowercase(), path.to_string_lossy().to_string());
+                    if !ext.is_empty() {
+                        ext_lookup.entry(base).or_insert(format!(".{}", ext));
+                    }
                 }
             }
         }
@@ -698,10 +753,10 @@ pub unsafe fn organize_icons(zones: &[crate::config::Zone], mon_x: i32, mon_y: i
     }
 
     let mut moved = 0usize;
+    let mut placements: Placements = Placements::new();
     let mut zone_msgs: Vec<String> = Vec::new();
 
     // Place icons in non-other zones (zone coords are monitor-relative, add monitor offset)
-    println!("[organize] 开始放置图标...");
     for (ni, z) in non_other.iter().enumerate() {
         let icons_in_zone = &classified[ni];
         if icons_in_zone.is_empty() { continue; }
@@ -718,14 +773,12 @@ pub unsafe fn organize_icons(zones: &[crate::config::Zone], mon_x: i32, mon_y: i
             spacing_scale,
         };
         let positions = shapes::generate_positions(&z.shape, &z.shape_text, &sp);
-        println!("[organize]   放置区域[{}] '{}': {} 图标, 形状={}",
-            ni, z.name, icons_in_zone.len(), z.shape.label());
         for (j, icon) in icons_in_zone.iter().enumerate() {
             let (px, py) = positions.get(j).copied().unwrap_or((sx, sy));
             let tx = z.x + px;
             let ty = z.y + py;
-            if j < 3 { println!("[organize]     icon[{}] '{}' -> ({},{})", icon.index, icon.name, tx, ty); }
             set_item_position(listview, icon.index, tx + offset_x, ty + offset_y);
+            placements.insert(icon.name.clone(), [tx, ty]);
             moved += 1;
         }
         zone_msgs.push(format!("{}: {}", z.name, icons_in_zone.len()));
@@ -767,6 +820,7 @@ pub unsafe fn organize_icons(zones: &[crate::config::Zone], mon_x: i32, mon_y: i
                 let tx = oz.x + px;
                 let ty = oz.y + py;
                 set_item_position(listview, icon.index, tx + offset_x, ty + offset_y);
+                placements.insert(icon.name.clone(), [tx, ty]);
                 moved += 1;
             }
             zone_msgs.push(format!("{}: {}", oz.name, unmatched.len()));
@@ -789,15 +843,49 @@ pub unsafe fn organize_icons(zones: &[crate::config::Zone], mon_x: i32, mon_y: i
     msg.push_str(&other_line);
 
     // Refresh layout while auto-arrange is still suppressed (so Explorer doesn't undo our work)
-    println!("[organize] 刷新布局 (LVM_ARRANGE)...");
     SendMessageW(listview, LVM_ARRANGE, LVA_DEFAULT, LPARAM::default());
 
     // Restore auto-arrange style
     if auto_arrange_was_on {
-        println!("[organize] 恢复 LVS_AUTOARRANGE");
         SetWindowLongW(listview, WINDOW_LONG_PTR_INDEX(-16i32), orig_style as i32);
     }
 
-    println!("[organize] 完成: {}", msg);
+    let _ = msg;
+    Ok(OrganizeResult { moved, placements })
+}
+
+/// Re-apply previously recorded icon placements on the monitor at (mon_x, mon_y).
+/// Placements are stored monitor-relative by icon display name, so they stay valid
+/// even when the virtual-desktop coordinates of this monitor change after reboot.
+pub unsafe fn restore_placements(placements: &Placements, mon_x: i32, mon_y: i32) -> Result<usize, String> {
+    if placements.is_empty() {
+        return Ok(0);
+    }
+    let dlv = find_desktop_listview_for_monitor(mon_x, mon_y)
+        .ok_or("在当前显示器上找不到桌面图标列表\n请确认该显示器已启用'显示桌面图标'")?;
+    let listview = dlv.hwnd;
+    let offset_x = mon_x - dlv.parent_left;
+    let offset_y = mon_y - dlv.parent_top;
+
+    let orig_style = GetWindowLongW(listview, WINDOW_LONG_PTR_INDEX(-16i32)) as u32;
+    let auto_arrange_was_on = (orig_style & LVS_AUTOARRANGE as u32) != 0;
+    if auto_arrange_was_on {
+        SetWindowLongW(listview, WINDOW_LONG_PTR_INDEX(-16i32), (orig_style & !(LVS_AUTOARRANGE as u32)) as i32);
+    }
+
+    let icons = get_all_icons_from(listview)?;
+    let mut moved = 0usize;
+    for icon in &icons {
+        if let Some(&[rx, ry]) = placements.get(&icon.name) {
+            set_item_position(listview, icon.index, rx + offset_x, ry + offset_y);
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        SendMessageW(listview, LVM_ARRANGE, LVA_DEFAULT, LPARAM::default());
+    }
+    if auto_arrange_was_on {
+        SetWindowLongW(listview, WINDOW_LONG_PTR_INDEX(-16i32), orig_style as i32);
+    }
     Ok(moved)
 }

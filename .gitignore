@@ -1,25 +1,24 @@
 # Rust build artifacts
 /target/
-
-# Release packages (uploaded separately to GitHub Releases)
 /release/
 
-# IDE
+# Nested local test/clone folder
+/DesktopOrganizer/
+
+# IDE / OS
 .idea/
 .vscode/
-*.swp
-*.swo
-
-# OS
 .DS_Store
 Thumbs.db
 desktop.ini
-# Temp development files (keep locally, exclude from repo)
-rcedit_err.txt
-rcedit_out.txt
-test_icon.ico
-winres.rc
-tray_background_*.md
-tray_icon_fix_*.md
-tray_watcher_*.md
-assets/app_icon.rc
+
+# Local packages / logs
+*.zip
+*.log
+
+# Internal development notes (kept locally)
+/BUILD_FIX.md
+/canvas_icon_preview_*.md
+/icon_thumbnails_*.md
+/undo_redo_*.md
+/zone_drag_shortcuts_*.md
